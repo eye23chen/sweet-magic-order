@@ -9,6 +9,7 @@ from datetime import datetime
 import psycopg2
 import psycopg2.extras
 import hashlib
+import hmac
 import urllib.parse
 import time
 
@@ -152,10 +153,10 @@ ECPAY_API_URL     = os.environ.get('ECPAY_API_URL', 'https://payment-stage.ecpay
 BASE_URL          = os.environ.get('BASE_URL', 'https://web-production-baae6.up.railway.app')
 
 def ecpay_check_mac(params):
-    sorted_params = sorted(params.items(), key=lambda x: x[0].lower())
+    sorted_params = sorted(((k, v) for k, v in params.items() if k != 'CheckMacValue'), key=lambda x: x[0].lower())
     raw = '&'.join(f'{k}={v}' for k, v in sorted_params)
     raw = f'HashKey={ECPAY_HASH_KEY}&{raw}&HashIV={ECPAY_HASH_IV}'
-    raw = urllib.parse.quote_plus(raw).lower()
+    raw = urllib.parse.quote_plus(raw, safe='-_.!*()').replace('~', '%7e').lower()   # 綠界用 .NET 的編碼規則
     return hashlib.sha256(raw.encode()).hexdigest().upper()
 
 def build_ecpay_form(order_id, total, name, quantity=1):
@@ -411,20 +412,34 @@ def ecpay_checkout(order_id):
 @app.route('/ecpay/callback', methods=['POST'])
 def ecpay_callback():
     data = request.form.to_dict()
-    rtn_code = data.get('RtnCode', '')
+    # 2026-12-25：原本沒驗證來源，任何人都能假冒「已付款」。先驗綠界檢查碼，再核對特店編號與金額
+    if (not hmac.compare_digest(ecpay_check_mac(data).encode(), data.get('CheckMacValue', '').encode())
+            or data.get('MerchantID') != ECPAY_MERCHANT_ID):
+        print('[綠界] 檢查碼不符，已擋下')
+        return '0|CheckMacValue Error', 400
     order_id = data.get('CustomField1', '')
-    if rtn_code == '1' and order_id:
-        conn = get_db()
-        cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-        cur.execute("UPDATE orders SET status='已付款' WHERE id=%s RETURNING *", (int(order_id),))
-        o = cur.fetchone()
+    if data.get('RtnCode') != '1' or not order_id.isdigit():
+        return '1|OK'
+    if data.get('SimulatePaid') == '1' and 'stage' not in ECPAY_API_URL:
+        return '1|OK'                       # 綠界後台的模擬付款，沒有真的收到錢
+    conn = get_db()
+    cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+    cur.execute('SELECT * FROM orders WHERE id=%s', (int(order_id),))
+    o = cur.fetchone()
+    amount_ok = bool(o) and str(o['total']) == data.get('TradeAmt')
+    changed = 0
+    if amount_ok:
+        cur.execute("UPDATE orders SET status='已付款' WHERE id=%s AND status NOT IN ('已付款','已出貨','已完成')", (o['id'],))
+        changed = cur.rowcount
         conn.commit()
-        cur.close()
-        conn.close()
-        if o:
-            src_name = SOURCE_NAMES.get(o.get('source_ip') or '', '')
-            threading.Thread(target=send_confirm_email, args=(o['email'], o['name'], o['quantity'], o['total'], o['payment'], o['address'], o['id'], '已付款', o.get('discount') or 0, o.get('promo_code') or ''), daemon=True).start()
-            threading.Thread(target=send_line_notify, args=(o['name'], o['phone'], o['quantity'], o['total'], o['payment'], o['address'], o['id'], '✅ 已付款', src_name), daemon=True).start()
+    cur.close()
+    conn.close()
+    if o and not amount_ok:                 # 錢是真的，但跟訂單金額對不上：不改狀態，通知人工確認
+        threading.Thread(target=send_line_notify, args=(o['name'], o['phone'], o['quantity'], o['total'], o['payment'], o['address'], o['id'], f"⚠️ 綠界實收 NT${data.get('TradeAmt')} 與訂單不符，請到綠界後台確認", ''), daemon=True).start()
+    elif changed:                           # 綠界會重送通知，只在第一次變成已付款時寄信
+        src_name = SOURCE_NAMES.get(o.get('source_ip') or '', '')
+        threading.Thread(target=send_confirm_email, args=(o['email'], o['name'], o['quantity'], o['total'], o['payment'], o['address'], o['id'], '已付款', o.get('discount') or 0, o.get('promo_code') or ''), daemon=True).start()
+        threading.Thread(target=send_line_notify, args=(o['name'], o['phone'], o['quantity'], o['total'], o['payment'], o['address'], o['id'], '✅ 已付款', src_name), daemon=True).start()
     return '1|OK'
 
 
